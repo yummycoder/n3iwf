@@ -25,6 +25,7 @@ func SendIKEMessageToUE(
 	if err != nil {
 		return err
 	}
+	cacheResponse(message, ikeSAKey, pkt)
 	ikeLog.Trace("Sending...")
 	return WriteIKEPacketToUE(udpConn, dstAddr, pkt)
 }
@@ -139,4 +140,18 @@ func SendChildSADeleteRequest(
 	SendUEInformationExchange(ikeUe.N3IWFIKESecurityAssociation, ikeUe.N3IWFIKESecurityAssociation.IKESAKey,
 		&deletePayload, false, false, ikeUe.N3IWFIKESecurityAssociation.ResponderMessageID,
 		ikeUe.IKEConnection.Conn, ikeUe.IKEConnection.UEAddr, ikeUe.IKEConnection.N3IWFAddr)
+}
+
+// lookupIKESA finds the N3IWF's IKE SA by its local SPI; set by Server.Run.
+var lookupIKESA func(spi uint64) (*n3iwf_context.IKESecurityAssociation, bool)
+
+// cacheResponse remembers an encrypted response on its IKE SA so that Dispatch can resend it when the UE
+// retransmits the request (the N3IWF is always the IKE responder: ResponderSPI is its local SPI).
+func cacheResponse(message *ike_message.IKEMessage, ikeSAKey *security.IKESAKey, pkt []byte) {
+	if ikeSAKey == nil || message.IKEHeader == nil || !message.IsResponse() || lookupIKESA == nil {
+		return // IKE_SA_INIT responses are not encrypted and are handled by HandleIKESAINIT
+	}
+	if ikeSA, ok := lookupIKESA(message.ResponderSPI); ok {
+		ikeSA.StoreLastResponse(message.MessageID, pkt)
+	}
 }

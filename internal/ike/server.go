@@ -71,6 +71,7 @@ func NewServer(n3iwf n3iwf) (*Server, error) {
 
 func (s *Server) Run(wg *sync.WaitGroup) error {
 	cfg := s.Config()
+	lookupIKESA = s.Context().IKESALoad
 
 	// Resolve UDP addresses
 	ip := cfg.GetIKEBindAddr()

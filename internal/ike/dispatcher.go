@@ -23,9 +23,13 @@ func (s *Server) Dispatch(
 		}
 	}()
 
-	if ikeSA != nil && ikeMessage.ExchangeType != ike_message.IKE_SA_INIT &&
-		!hasExpectedMessageID(ikeMessage, ikeSA) {
-		return
+	if ikeSA != nil && ikeMessage.ExchangeType != ike_message.IKE_SA_INIT {
+		if resendCachedResponse(udpConn, remoteAddr, ikeMessage, ikeSA) {
+			return
+		}
+		if !hasExpectedMessageID(ikeMessage, ikeSA) {
+			return
+		}
 	}
 
 	switch ikeMessage.ExchangeType {
@@ -60,6 +64,32 @@ func hasExpectedMessageID(
 		ikeLog.Warnf("Unexpected response MessageID. Expected %d, got %d",
 			ikeSA.ResponderMessageID, ikeMessage.MessageID)
 		return false
+	}
+	return true
+}
+
+// resendCachedResponse handles a retransmitted request (RFC 7296 2.1): a request whose MessageID is the one just
+// answered is not processed again; the N3IWF resends the response it sent, unchanged. Without this, a lost response
+// leaves the UE retransmitting until it gives up and deletes the IKE SA (e.g. a DPD exchange over a lossy link).
+func resendCachedResponse(
+	udpConn *net.UDPConn, remoteAddr *net.UDPAddr,
+	ikeMessage *ike_message.IKEMessage,
+	ikeSA *n3iwf_context.IKESecurityAssociation,
+) bool {
+	if ikeMessage.IsResponse() || ikeMessage.MessageID+1 != ikeSA.InitiatorMessageID {
+		return false
+	}
+	pkt, ok := ikeSA.LastResponse(ikeMessage.MessageID)
+	if !ok {
+		return false
+	}
+	ikeLog := logger.IKELog
+	if err := WriteIKEPacketToUE(udpConn, remoteAddr, pkt); err != nil {
+		ikeLog.Warnf("Retransmitted request MessageID %d: resend of cached response failed: %v",
+			ikeMessage.MessageID, err)
+	} else {
+		ikeLog.Infof("Retransmitted request MessageID %d (exchange %d): resent cached response",
+			ikeMessage.MessageID, ikeMessage.ExchangeType)
 	}
 	return true
 }

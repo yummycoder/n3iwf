@@ -100,8 +100,13 @@ type IKESecurityAssociation struct {
 	IKESAClosedCh      chan struct{}
 	IsUseDPD           bool
 	OutstandingRequest atomic.Bool // one outbound IKE request; RFC 7296 default window is one
-	RekeyRequestMu     sync.Mutex
-	RekeyRequest       *RekeyRequestState
+	// Last response sent on this SA, as sent (encrypted, with the NAT-T zero prefix if any). RFC 7296 2.1: when the
+	// initiator retransmits the request it answers, the responder resends this response unchanged.
+	lastResponseMu    sync.Mutex
+	lastResponseMsgID uint32
+	lastResponsePkt   []byte
+	RekeyRequestMu    sync.Mutex
+	RekeyRequest      *RekeyRequestState
 }
 
 type RekeyRequestKind uint8
@@ -439,4 +444,22 @@ func (ikeUe *N3IWFIkeUe) CompleteChildSA(msgID uint32, outboundSPI uint32,
 	ikeUe.N3iwfCtx.ChildSA.Store(childSA.InboundSPI, childSA)
 
 	return childSA, nil
+}
+
+// StoreLastResponse keeps the encoded response to request messageID for retransmission (RFC 7296 2.1).
+func (ikeSA *IKESecurityAssociation) StoreLastResponse(messageID uint32, pkt []byte) {
+	ikeSA.lastResponseMu.Lock()
+	defer ikeSA.lastResponseMu.Unlock()
+	ikeSA.lastResponseMsgID = messageID
+	ikeSA.lastResponsePkt = append([]byte(nil), pkt...)
+}
+
+// LastResponse returns the encoded response sent to request messageID, if it is the last one sent.
+func (ikeSA *IKESecurityAssociation) LastResponse(messageID uint32) ([]byte, bool) {
+	ikeSA.lastResponseMu.Lock()
+	defer ikeSA.lastResponseMu.Unlock()
+	if ikeSA.lastResponsePkt == nil || ikeSA.lastResponseMsgID != messageID {
+		return nil, false
+	}
+	return ikeSA.lastResponsePkt, true
 }

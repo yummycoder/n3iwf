@@ -1,7 +1,9 @@
 package ike
 
 import (
+	"net"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -47,4 +49,41 @@ func TestHasExpectedMessageID(t *testing.T) {
 			require.Equal(t, uint32(7), ikeSA.ResponderMessageID)
 		})
 	}
+}
+
+func TestDispatchResendsCachedResponse(t *testing.T) {
+	n3iwf, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	require.NoError(t, err)
+	defer n3iwf.Close()
+	ue, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	require.NoError(t, err)
+	defer ue.Close()
+	ueAddr := ue.LocalAddr().(*net.UDPAddr)
+	n3iwfAddr := n3iwf.LocalAddr().(*net.UDPAddr)
+
+	ikeSA := &n3iwf_context.IKESecurityAssociation{InitiatorMessageID: 8, ResponderMessageID: 2}
+	cached := []byte("cached response to request 7")
+	ikeSA.StoreLastResponse(7, cached)
+	request := func(id uint32) *ike_message.IKEMessage {
+		return &ike_message.IKEMessage{IKEHeader: &ike_message.IKEHeader{
+			ExchangeType: ike_message.INFORMATIONAL, MessageID: id,
+		}}
+	}
+
+	// retransmission of the request just answered: cached response resent, state unchanged
+	s := &Server{}
+	s.Dispatch(n3iwf, n3iwfAddr, ueAddr, request(7), nil, ikeSA)
+	buf := make([]byte, 128)
+	require.NoError(t, ue.SetReadDeadline(time.Now().Add(time.Second)))
+	n, _, err := ue.ReadFromUDP(buf)
+	require.NoError(t, err)
+	require.Equal(t, cached, buf[:n])
+	require.Equal(t, uint32(8), ikeSA.InitiatorMessageID)
+
+	// older request, or nothing cached for it: no resend
+	require.False(t, resendCachedResponse(n3iwf, ueAddr, request(6), ikeSA))
+	ikeSA.StoreLastResponse(5, cached)
+	require.False(t, resendCachedResponse(n3iwf, ueAddr, request(7), ikeSA))
+	// the next new request is processed normally
+	require.False(t, resendCachedResponse(n3iwf, ueAddr, request(8), ikeSA))
 }
