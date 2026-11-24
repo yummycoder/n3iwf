@@ -60,6 +60,12 @@ const (
 	ueHandoverAttach   = "handover attach"
 	ueHandoverReady    = "handover ready"
 	ueSecondaryRelease = "secondary release"
+	// Two-phase swap to the N3IWF: after "handover ready" the UE keeps its old
+	// master's CP/DP (uplink stays on it) until the N3IWF reports the outcome
+	// over the relay: "swap complete" (path switched, release done) or
+	// "swap failed" (the UE reverts its N1 to the old master).
+	ueSwapComplete = "swap complete"
+	ueSwapFailed   = "swap failed"
 
 	swapAttachTimeout   = 10 * time.Second
 	swapNgapTimeout     = 5 * time.Second
@@ -156,7 +162,7 @@ func teidFromBytes(b []byte) (uint32, bool) {
 
 // pendingSwapAttach links an Xn handover request to the UE's relay attach.
 type pendingSwapAttach struct {
-	ctx     xnHandoverContext
+	ctx      xnHandoverContext
 	ikeUe    *n3iwf_context.N3IWFIkeUe
 	attached chan net.Conn
 }
@@ -379,9 +385,18 @@ func (s *Server) handleSwapToN3iwf(conn net.Conn, imsi string, data []byte) {
 	select {
 	case relay = <-pa.attached:
 	case <-time.After(swapAttachTimeout):
-		pendingAttachTake(hc.Imsi)
-		s.swapComplete(conn, hc.Imsi, xnHandoverAck{Accepted: false, Reason: "timeout waiting for the UE N1 relay attach"})
-		return
+		if pendingAttachTake(hc.Imsi) != nil {
+			s.swapComplete(conn, hc.Imsi, xnHandoverAck{Accepted: false, Reason: "timeout waiting for the UE N1 relay attach"})
+			return
+		}
+		// The attach handler took the entry just as the timer fired: it is
+		// about to hand over the relay (and has told the UE "ready").
+		select {
+		case relay = <-pa.attached:
+		case <-time.After(2 * time.Second):
+			s.swapComplete(conn, hc.Imsi, xnHandoverAck{Accepted: false, Reason: "relay attach lost"})
+			return
+		}
 	}
 	tAttach := time.Since(start)
 
@@ -406,8 +421,12 @@ func (s *Server) handleSwapToN3iwf(conn net.Conn, imsi string, data []byte) {
 	oldMaster := message.SwapTunnel{TEID: binary.BigEndian.Uint32(secTeid), Addr: hc.SecondaryN3Ip}
 	fail := func(reason string) {
 		ikeLog.Errorf("Role swap to N3IWF for %s failed: %s", hc.Imsi, reason)
-		ranUe.MnSwap = nil
 		n3iwfCtx.DeleteRanUe(ranUe.RanUeNgapId)
+		// The UE still has its old master's CP/DP: tell it to revert its N1.
+		if _, err := relay.Write([]byte(ueSwapFailed)); err != nil {
+			ikeLog.Warnf("Role swap: notify UE of the failure: %v", err)
+		}
+		_ = relay.Close()
 		s.swapComplete(conn, hc.Imsi, xnHandoverAck{Accepted: false, Reason: reason})
 	}
 	transfer, err := message.BuildMnSwapPathSwitchRequestTransfer(own, &oldMaster, pdu.QFIList)
@@ -477,6 +496,11 @@ func (s *Server) handleSwapToN3iwf(conn net.Conn, imsi string, data []byte) {
 	st.Mu.Lock()
 	keep := st.GnbSecondary
 	st.Mu.Unlock()
+	// Phase 5: the UE may now move its uplink (release) or keep the old
+	// master as its secondary leg (keep).
+	if _, err := relay.Write([]byte(ueSwapComplete)); err != nil {
+		ikeLog.Errorf("Role swap: send swap complete to UE: %v", err)
+	}
 	s.swapComplete(conn, hc.Imsi, xnHandoverAck{
 		Accepted:      true,
 		UlPrimaryTeid: hex.EncodeToString(ps.ULPrimaryTEID),
@@ -736,15 +760,23 @@ func (s *Server) swapBackToGnb(st *n3iwf_context.MnSwapState, ranUe *n3iwf_conte
 	ikeLog.Infof("Role swap back: sent handover command to UE %s (target %s:%d)", st.Supi, ack.TargetCpIp, ack.TargetCpPort)
 
 	t, _, data, err = xnReadPdu(conn, swapXnCompleteLimit)
-	if err != nil || t != xnTypeHandoverComplete {
-		return 0, fmt.Errorf("read Xn Handover Complete: type %d, %v", t, err)
-	}
 	var done xnHandoverAck
-	if err := json.Unmarshal(data, &done); err != nil {
-		return 0, fmt.Errorf("decode Xn Handover Complete: %w", err)
+	if err == nil && t == xnTypeHandoverComplete {
+		err = json.Unmarshal(data, &done)
+		if err == nil && !done.Accepted {
+			err = fmt.Errorf("handover failed at target: %s", done.Reason)
+		}
+	} else if err == nil {
+		err = fmt.Errorf("unexpected Xn PDU type %d", t)
 	}
-	if !done.Accepted {
-		return 0, fmt.Errorf("handover failed at target: %s", done.Reason)
+	if err != nil {
+		// After "handover ready" the UE has already left this relay (it
+		// closes it); the core's state then depends on how far the target
+		// got. Report what we know.
+		st.Mu.Lock()
+		left := st.Relay == nil
+		st.Mu.Unlock()
+		return 0, fmt.Errorf("swap back did not complete (%v); UE left the N3IWF relay: %v", err, left)
 	}
 
 	// The gNB is the UE's RAN node at the AMF now: drop our UE-associated NG
@@ -762,7 +794,6 @@ func (s *Server) swapBackToGnb(st *n3iwf_context.MnSwapState, ranUe *n3iwf_conte
 	st.Relay = nil
 	st.UplinkTEID = pdu.GTPConnInfo.OutgoingTEID
 	st.Mu.Unlock()
-	ranUe.MnSwap = nil
 	s.Context().DeleteRanUe(ranUe.RanUeNgapId)
 	_ = relay.Close()
 	return pdu.GTPConnInfo.OutgoingTEID, nil
@@ -800,6 +831,15 @@ func (s *Server) apiReleaseSecondary(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	start := time.Now()
+	// The UE moves its uplink off the gNB first (the gNB's DC UL TEID dies
+	// with the DC release) and keeps the gNB DP open for in-flight DL for a
+	// grace period that covers the release below.
+	if relay != nil {
+		if _, err := relay.Write([]byte(ueSecondaryRelease)); err != nil {
+			logger.IKELog.Warnf("Role swap: notify UE of the secondary release: %v", err)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
 	own := message.SwapTunnel{TEID: pdu.GTPConnInfo.IncomingTEID, Addr: s.Config().GetN3iwfGtpBindAddress()}
 	if err := s.mnSwapDcRelease(ranUe, pdu, own); err != nil {
 		writeJSON(w, http.StatusInternalServerError, apiSwapResponse{Message: "DC release: " + err.Error()})
@@ -810,11 +850,6 @@ func (s *Server) apiReleaseSecondary(w http.ResponseWriter, r *http.Request) {
 	st.GnbSecondaryDlTei = nil
 	st.GnbSecondaryN3Ip = ""
 	st.Mu.Unlock()
-	if relay != nil {
-		if _, err := relay.Write([]byte(ueSecondaryRelease)); err != nil {
-			logger.IKELog.Warnf("Role swap: notify UE of the secondary release: %v", err)
-		}
-	}
 	ms := time.Since(start).Milliseconds()
 	logger.IKELog.Infof("Role swap: gNB secondary of %s released (%d ms)", req.Imsi, ms)
 	writeJSON(w, http.StatusOK, apiSwapResponse{Message: "gNB secondary released", Role: n3iwf_context.MnSwapRoleMN, Millis: ms})

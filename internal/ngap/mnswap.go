@@ -142,7 +142,12 @@ func mnSwapDownlinkNAS(ue *n3iwf_context.N3IWFRanUe, nasPdu []byte) bool {
 	}
 	st.Mu.Lock()
 	conn := st.Relay
+	current := st.RanUe == ue
 	st.Mu.Unlock()
+	if !current {
+		logger.NgapLog.Warnf("Role-swap UE %s: DL NAS for a stale NG connection %d dropped", st.Supi, ue.RanUeNgapId)
+		return true
+	}
 	if conn == nil {
 		logger.NgapLog.Warnf("Role-swap UE %s: DL NAS dropped, no N1 relay connection", st.Supi)
 		return true
@@ -173,7 +178,6 @@ func (s *Server) mnSwapContextRelease(ue *n3iwf_context.N3IWFRanUe) bool {
 	relay := st.Relay
 	st.Relay = nil
 	st.Mu.Unlock()
-	ue.MnSwap = nil
 	s.Context().DeleteRanUe(ue.RanUeNgapId)
 	if relay != nil {
 		_ = relay.Close()
