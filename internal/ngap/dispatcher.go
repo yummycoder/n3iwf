@@ -93,7 +93,11 @@ func (s *Server) NGAPDispatch(conn net.Conn, msg []byte) {
 		case ngapType.ProcedureCodeNGReset:
 			s.HandleNGResetAcknowledge(amf, pdu)
 		case ngapType.ProcedureCodePDUSessionResourceModifyIndication:
-			s.HandlePDUSessionResourceModifyConfirm(amf, pdu)
+			if !s.mnSwapModifyConfirm(pdu) {
+				s.HandlePDUSessionResourceModifyConfirm(amf, pdu)
+			}
+		case ngapType.ProcedureCodePathSwitchRequest:
+			s.HandlePathSwitchRequestAcknowledge(pdu)
 		case ngapType.ProcedureCodeRANConfigurationUpdate:
 			s.HandleRANConfigurationUpdateAcknowledge(amf, pdu)
 		default:
@@ -112,6 +116,8 @@ func (s *Server) NGAPDispatch(conn net.Conn, msg []byte) {
 			s.HandleNGSetupFailure(sctpAddr, conn, pdu)
 		case ngapType.ProcedureCodeRANConfigurationUpdate:
 			s.HandleRANConfigurationUpdateFailure(amf, pdu)
+		case ngapType.ProcedureCodePathSwitchRequest:
+			s.HandlePathSwitchRequestFailure(pdu)
 		default:
 			ngapLog.Warnf("Not implemented NGAP message(unsuccessfulOutcome), procedureCode:%d]\n",
 				unsuccessfulOutcome.ProcedureCode.Value)

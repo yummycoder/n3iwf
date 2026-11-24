@@ -224,6 +224,30 @@ type MnAnchoredSN struct {
 	Enable      bool                   `yaml:"enable" valid:"optional"`
 	Kn3iwfHex   string                 `yaml:"kn3iwfHex,omitempty" valid:"optional,hexadecimal"`
 	TestSession *MnAnchoredTestSession `yaml:"testSession,omitempty" valid:"optional"`
+	RoleSwap    *MnRoleSwap            `yaml:"roleSwap,omitempty" valid:"optional"`
+}
+
+// MnRoleSwap enables the MN<->SN role swap between a gNB master and this
+// N3IWF: an Xn-style TCP endpoint that gNBs use to hand the master role to
+// the N3IWF (free-ran-ue Xn framing), and an HTTP API to trigger the swap
+// back to a gNB and the release of a retained gNB secondary.
+type MnRoleSwap struct {
+	Enable           bool   `yaml:"enable" valid:"optional"`
+	XnListenAddress  string `yaml:"xnListenAddress,omitempty" valid:"optional"`  // host:port, e.g. 192.168.20.2:31415
+	APIListenAddress string `yaml:"apiListenAddress,omitempty" valid:"optional"` // host:port, e.g. 0.0.0.0:40105
+}
+
+// GetMnRoleSwap returns the role-swap endpoints, or ok=false when disabled.
+func (c *Config) GetMnRoleSwap() (xnAddr, apiAddr string, ok bool) {
+	c.RLock()
+	defer c.RUnlock()
+	if c.Configuration == nil || c.Configuration.MnAnchoredSN == nil ||
+		!c.Configuration.MnAnchoredSN.Enable || c.Configuration.MnAnchoredSN.RoleSwap == nil ||
+		!c.Configuration.MnAnchoredSN.RoleSwap.Enable {
+		return "", "", false
+	}
+	rs := c.Configuration.MnAnchoredSN.RoleSwap
+	return rs.XnListenAddress, rs.APIListenAddress, true
 }
 
 func (c *Config) MnAnchoredSNEnabled() bool {

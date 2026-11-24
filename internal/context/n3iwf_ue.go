@@ -25,6 +25,12 @@ type N3IWFRanUe struct {
 
 	// NAS TCP Connection
 	TCPConnection net.Conn
+
+	// MnSwap is set when this UE-associated NG connection exists because the
+	// N3IWF took over the master role of an MN-anchored SN UE (role swap).
+	// NAS then travels over MnSwap.Relay (raw free-ran-ue N1 framing), and a
+	// UE Context Release must not delete the IKE SA or the user plane.
+	MnSwap *MnSwapState
 }
 
 func (n3iwfUe *N3IWFRanUe) init(ranUeNgapId int64) {

@@ -93,6 +93,17 @@ func (s *Server) listenAndServe(wg *sync.WaitGroup) {
 			continue
 		}
 
+		if ikeUe.MnAnchored {
+			// MN-anchored SN UE: no NGAP context behind this NAS TCP
+			// connection. It is either n3iwue's own (idle) connection or the
+			// UE's N1 relay for an MN role swap; the role-swap handler tells
+			// them apart by the first message.
+			if h := n3iwf_context.MnRelayHandler; h != nil {
+				go h(ikeUe, connection)
+			}
+			continue
+		}
+
 		ranUe, err := n3iwfCtx.RanUeLoadFromIkeSPI(ikeUe.N3IWFIKESecurityAssociation.LocalSPI)
 		if err != nil {
 			nwucpLog.Errorf("RanUe context not found : %v", err)

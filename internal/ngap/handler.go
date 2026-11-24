@@ -1269,6 +1269,11 @@ func (s *Server) HandleUEContextReleaseCommand(
 		printAndGetCause(cause)
 	}
 
+	if ue, ok := ranUe.(*n3iwf_context.N3IWFRanUe); ok && s.mnSwapContextRelease(ue) {
+		metricStatusOk = true
+		return
+	}
+
 	ranUe.GetSharedCtx().UeCtxRelState = n3iwf_context.UeCtxRelStateOngoing
 
 	message.SendUEContextReleaseComplete(ranUe, nil)
@@ -1432,6 +1437,9 @@ func (s *Server) HandleDownlinkNASTransport(
 	if nasPDU != nil {
 		switch ue := ranUe.(type) {
 		case *n3iwf_context.N3IWFRanUe:
+			if mnSwapDownlinkNAS(ue, []byte(nasPDU.Value)) {
+				break // role-swap UE: NAS goes over its N1 relay
+			}
 			// Send EAP5G NAS to UE
 			spi, ok := n3iwfCtx.IkeSpiLoad(ue.RanUeNgapId)
 			if !ok {
