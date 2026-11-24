@@ -105,6 +105,7 @@ func (s *Server) Run(wg *sync.WaitGroup) error {
 	go s.server(wg)
 
 	go s.serveSNControl()
+	s.startMnRoleSwap()
 
 	return nil
 }
