@@ -38,8 +38,8 @@ import (
 	"fmt"
 	"net"
 	"net/http"
-	"strings"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -776,9 +776,9 @@ func (s *Server) apiSwapBack(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req apiSwapRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err == nil && req.Target == "" && req.Target != "" {
-		req.Target = req.Target
-		if h, _, e := net.SplitHostPort(req.Target); e == nil {
+	if err := json.NewDecoder(r.Body).Decode(&req); err == nil && req.Target == "" && req.TargetXn != "" {
+		req.Target = req.TargetXn
+		if h, _, e := net.SplitHostPort(req.TargetXn); e == nil {
 			req.Target = h
 		}
 	}
