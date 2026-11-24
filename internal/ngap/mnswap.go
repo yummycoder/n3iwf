@@ -171,6 +171,12 @@ func (s *Server) mnSwapContextRelease(ue *n3iwf_context.N3IWFRanUe) bool {
 		return false
 	}
 	message.SendUEContextReleaseComplete(ue, nil)
+	if v, ok := n3iwf_context.SwapBackDone.Load(ue.RanUeNgapId); ok {
+		select {
+		case v.(chan struct{}) <- struct{}{}:
+		default:
+		}
+	}
 	var relay net.Conn
 	st.Mu.Lock()
 	if st.RanUe == ue { // only the live NG connection owns the relay

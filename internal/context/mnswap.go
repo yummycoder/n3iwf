@@ -36,6 +36,9 @@ type MnSwapState struct {
 
 	// UplinkTEID is the UPF UL TEID the N3IWF leg currently uses.
 	UplinkTEID uint32
+	// SnUlTeid is the SN-leg (DC) UL TEID before the swap to master; it is
+	// restored on the swap back.
+	SnUlTeid uint32
 
 	// GnbSecondary is set while the old gNB master is retained as the SN
 	// (swap without release). Its DL tunnel is kept for the later release.
@@ -72,6 +75,9 @@ var (
 
 	// PathSwitchWaiters: RAN UE NGAP ID -> chan PathSwitchResult (buffered 1)
 	PathSwitchWaiters sync.Map
+	// SwapBackDone: RAN UE NGAP ID -> chan struct{}, signalled when the AMF
+	// releases the N3IWF master's NG connection after a swap back.
+	SwapBackDone sync.Map
 	// ModifyConfirmWaiters: RAN UE NGAP ID -> chan ModifyConfirmResult (buffered 1)
 	ModifyConfirmWaiters sync.Map
 

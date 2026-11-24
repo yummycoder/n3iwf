@@ -39,6 +39,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"os"
 	"sync"
 	"time"
 
@@ -76,6 +77,9 @@ const (
 	ueSecondaryMoved   = "secondary moved"
 	ueSecondaryClosed  = "secondary closed"
 	ueSecondaryRestore = "secondary restore"
+	// v2: "secondary drain" - the gNB secondary is released at the core with
+	// an End Marker; the UE keeps its DL open until the gNB's end marker.
+	ueSecondaryDrain = "secondary drain"
 
 	swapAttachTimeout   = 10 * time.Second
 	swapNgapTimeout     = 5 * time.Second
@@ -267,22 +271,24 @@ func (s *Server) startMnRoleSwap() {
 	ikeLog := logger.IKELog
 	n3iwf_context.MnRelayHandler = s.handleMnRelayConn
 	if xnAddr != "" {
-		ln, err := net.Listen("tcp", xnAddr)
-		if err != nil {
-			ikeLog.Errorf("Role swap: Xn listen %s: %v", xnAddr, err)
-		} else {
-			ikeLog.Infof("Role swap: Xn endpoint listening on %s", xnAddr)
-			go func() {
-				for {
-					conn, err := ln.Accept()
-					if err != nil {
-						ikeLog.Errorf("Role swap: Xn accept: %v", err)
-						return
-					}
-					go s.handleSwapXnConn(conn)
+		ikeLog.Infof("Role swap: xnListenAddress %s ignored (v2: no Xn; signalling relayed by the AMF)", xnAddr)
+	}
+	sock := n3iwfMnSwapSocket()
+	_ = os.Remove(sock)
+	if ln, err := net.Listen("unix", sock); err != nil {
+		ikeLog.Errorf("Role swap: listen %s: %v", sock, err)
+	} else {
+		ikeLog.Infof("Role swap: socket for AMF requests on %s", sock)
+		go func() {
+			for {
+				conn, err := ln.Accept()
+				if err != nil {
+					ikeLog.Errorf("Role swap: socket accept: %v", err)
+					return
 				}
-			}()
-		}
+				go s.handleSwapSockConn(conn)
+			}
+		}()
 	}
 	if apiAddr != "" {
 		mux := http.NewServeMux()
@@ -303,33 +309,78 @@ func (s *Server) startMnRoleSwap() {
 // gNB -> N3IWF
 // ---------------------------------------------------------------------------
 
-func (s *Server) handleSwapXnConn(conn net.Conn) {
-	ikeLog := logger.IKELog
-	t, imsi, data, err := xnReadPdu(conn, 10*time.Second)
-	if err != nil {
-		ikeLog.Warnf("Role swap: Xn read: %v", err)
-		_ = conn.Close()
-		return
-	}
-	switch t {
-	case xnTypeHandoverRequest:
-		s.handleSwapToN3iwf(conn, imsi, data) // owns conn
-	case xnTypeForward:
-		// DL data forwarding from the old master is not supported toward the
-		// N3IWF (its DL arrives over the retained/serving gNB leg instead).
-		_ = conn.Close()
-	default:
-		ikeLog.Warnf("Role swap: unexpected Xn PDU type %d from %s", t, conn.RemoteAddr())
-		_ = conn.Close()
-	}
+// amfSwapMsg / amfSwapReply: one JSON request and one JSON reply per unix
+// socket connection between the AMF and the N3IWF (see the AMF's
+// internal/ngap/mnswap.go).
+type amfSwapMsg struct {
+	Type        string          `json:"type"`
+	Supi        string          `json:"supi"`
+	AmfUeNgapId int64           `json:"amfUeNgapId"`
+	Target      string          `json:"target,omitempty"`
+	Container   json.RawMessage `json:"container,omitempty"`
 }
 
-func (s *Server) handleSwapToN3iwf(conn net.Conn, imsi string, data []byte) {
+type amfSwapReply struct {
+	Status    string          `json:"status"`
+	Error     string          `json:"error,omitempty"`
+	Container json.RawMessage `json:"container,omitempty"`
+}
+
+func n3iwfMnSwapSocket() string {
+	if v := os.Getenv("N3IWF_MNSWAP_SOCKET"); v != "" {
+		return v
+	}
+	return "/run/l25gc/n3iwf-mnswap.sock"
+}
+
+func amfMnSwapSocket() string {
+	if v := os.Getenv("AMF_MNSWAP_SOCKET"); v != "" {
+		return v
+	}
+	return "/run/l25gc/amf-mnswap.sock"
+}
+
+// handleSwapSockConn serves one AMF request: "swap-prepare" (a gNB master's
+// HandoverRequired toward this N3IWF). The reply (the preparation result) is
+// sent as soon as the relay is ready; the swap then continues here.
+func (s *Server) handleSwapSockConn(conn net.Conn) {
 	ikeLog := logger.IKELog
-	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(15 * time.Second))
+	var once sync.Once
+	reply := func(ack xnHandoverAck) {
+		once.Do(func() {
+			rep := amfSwapReply{Status: "ok"}
+			if !ack.Accepted {
+				rep = amfSwapReply{Status: "error", Error: ack.Reason}
+			} else if b, err := json.Marshal(ack); err == nil {
+				rep.Container = b
+			} else {
+				rep = amfSwapReply{Status: "error", Error: err.Error()}
+			}
+			if err := json.NewEncoder(conn).Encode(rep); err != nil {
+				ikeLog.Errorf("Role swap: reply to the AMF: %v", err)
+			}
+			_ = conn.Close()
+		})
+	}
+	defer reply(xnHandoverAck{Accepted: false, Reason: "N3IWF: no preparation result"})
+	var req amfSwapMsg
+	if err := json.NewDecoder(conn).Decode(&req); err != nil {
+		reply(xnHandoverAck{Accepted: false, Reason: "decode request: " + err.Error()})
+		return
+	}
+	if req.Type != "swap-prepare" {
+		reply(xnHandoverAck{Accepted: false, Reason: "unknown request type " + req.Type})
+		return
+	}
+	s.handleSwapToN3iwf(reply, req.Supi, req.Container)
+}
+
+func (s *Server) handleSwapToN3iwf(reply func(xnHandoverAck), imsi string, data []byte) {
+	ikeLog := logger.IKELog
 	reject := func(reason string) {
 		ikeLog.Warnf("Role swap to N3IWF for %s rejected: %s", imsi, reason)
-		_ = xnWriteJSON(conn, xnTypeHandoverAck, imsi, xnHandoverAck{Accepted: false, Reason: reason})
+		reply(xnHandoverAck{Accepted: false, Reason: reason})
 	}
 	var hc xnHandoverContext
 	if err := json.Unmarshal(data, &hc); err != nil {
@@ -340,7 +391,7 @@ func (s *Server) handleSwapToN3iwf(conn net.Conn, imsi string, data []byte) {
 		hc.Imsi = imsi
 	}
 	start := time.Now()
-	ikeLog.Infof("Role swap: Xn Handover Request for %s (AMF UE NGAP ID %d, release old master: %v)",
+	ikeLog.Infof("Role swap: swap-prepare from the AMF for %s (AMF UE NGAP ID %d, release old master: %v)",
 		hc.Imsi, hc.AmfUeNgapId, hc.ReleaseSecondary)
 
 	ikeUe, pdu := s.mnSwapIkeUe(hc.Imsi)
@@ -381,23 +432,20 @@ func (s *Server) handleSwapToN3iwf(conn net.Conn, imsi string, data []byte) {
 	// Phase 1: prepare and wait for the UE's N1 relay attach.
 	pa := &pendingSwapAttach{ctx: hc, ikeUe: ikeUe, attached: make(chan net.Conn, 1)}
 	pendingAttachStore(hc.Imsi, pa)
-	if err := xnWriteJSON(conn, xnTypeHandoverAck, hc.Imsi, xnHandoverAck{
+	reply(xnHandoverAck{
 		Accepted:     true,
 		Deferred:     true,
 		TargetN3iwf:  true,
 		TargetCpIp:   s.Config().GetIPSecGatewayAddr(),
 		TargetCpPort: int(s.Config().GetNasTcpPort()),
-	}); err != nil {
-		pendingAttachTake(hc.Imsi)
-		ikeLog.Errorf("Role swap: send Xn ack: %v", err)
-		return
-	}
+		UlDcTeid:     teidHex(pdu.GTPConnInfo.OutgoingTEID),
+	})
 	var relay net.Conn
 	select {
 	case relay = <-pa.attached:
 	case <-time.After(swapAttachTimeout):
 		if pendingAttachTake(hc.Imsi) != nil {
-			s.swapComplete(conn, hc.Imsi, xnHandoverAck{Accepted: false, Reason: "timeout waiting for the UE N1 relay attach"})
+			s.swapOutcome(hc.Imsi, xnHandoverAck{Accepted: false, Reason: "timeout waiting for the UE N1 relay attach"})
 			return
 		}
 		// The attach handler took the entry just as the timer fired: it is
@@ -411,7 +459,7 @@ func (s *Server) handleSwapToN3iwf(conn net.Conn, imsi string, data []byte) {
 					_ = c.Close()
 				}
 			}()
-			s.swapComplete(conn, hc.Imsi, xnHandoverAck{Accepted: false, Reason: "relay attach lost"})
+			s.swapOutcome(hc.Imsi, xnHandoverAck{Accepted: false, Reason: "relay attach lost"})
 			return
 		}
 	}
@@ -421,7 +469,7 @@ func (s *Server) handleSwapToN3iwf(conn net.Conn, imsi string, data []byte) {
 	n3iwfCtx := s.Context()
 	ranUe := n3iwfCtx.NewN3iwfRanUe()
 	if ranUe == nil {
-		s.swapComplete(conn, hc.Imsi, xnHandoverAck{Accepted: false, Reason: "RAN UE NGAP ID allocation failed"})
+		s.swapOutcome(hc.Imsi, xnHandoverAck{Accepted: false, Reason: "RAN UE NGAP ID allocation failed"})
 		return
 	}
 	ranUe.AmfUeNgapId = hc.AmfUeNgapId
@@ -444,7 +492,7 @@ func (s *Server) handleSwapToN3iwf(conn net.Conn, imsi string, data []byte) {
 			ikeLog.Warnf("Role swap: notify UE of the failure: %v", err)
 		}
 		_ = relay.Close()
-		s.swapComplete(conn, hc.Imsi, xnHandoverAck{Accepted: false, Reason: reason})
+		s.swapOutcome(hc.Imsi, xnHandoverAck{Accepted: false, Reason: reason})
 	}
 	transfer, err := message.BuildMnSwapPathSwitchRequestTransfer(own, &oldMaster, pdu.QFIList)
 	if err != nil {
@@ -487,6 +535,10 @@ func (s *Server) handleSwapToN3iwf(conn net.Conn, imsi string, data []byte) {
 	ulPrimary, _ := teidFromBytes(ps.ULPrimaryTEID) // 0 (no change) if the Ack had none
 
 	// Phase 3: the N3IWF leg is the primary tunnel now: use the primary UL TEID.
+	// Keep the SN-leg (DC) UL TEID for the swap back.
+	st.Mu.Lock()
+	st.SnUlTeid = pdu.GTPConnInfo.OutgoingTEID
+	st.Mu.Unlock()
 	if err := s.setSessionUplinkTEID(ikeUe, pdu, ulPrimary); err != nil {
 		ikeLog.Errorf("Role swap: re-program UL TEID: %v (UL keeps TEID %d)", err, pdu.GTPConnInfo.OutgoingTEID)
 	}
@@ -534,7 +586,7 @@ func (s *Server) handleSwapToN3iwf(conn net.Conn, imsi string, data []byte) {
 	if _, err := relay.Write([]byte(verdict)); err != nil {
 		ikeLog.Errorf("Role swap: send %q to UE: %v", verdict, err)
 	}
-	s.swapComplete(conn, hc.Imsi, xnHandoverAck{
+	s.swapOutcome(hc.Imsi, xnHandoverAck{
 		Accepted:      true,
 		UlPrimaryTeid: hex.EncodeToString(ps.ULPrimaryTEID),
 		UlDcTeid:      hex.EncodeToString(ps.ULDcTEID),
@@ -544,9 +596,31 @@ func (s *Server) handleSwapToN3iwf(conn net.Conn, imsi string, data []byte) {
 		map[bool]string{true: "kept as SN", false: "released"}[keep], tAttach, tPsAck, tRel, time.Since(start))
 }
 
-func (s *Server) swapComplete(conn net.Conn, imsi string, msg xnHandoverAck) {
-	if err := xnWriteJSON(conn, xnTypeHandoverComplete, imsi, msg); err != nil {
-		logger.IKELog.Errorf("Role swap: send Xn Handover Complete: %v", err)
+// swapOutcome records the end of a swap to the N3IWF. v2 has no completion
+// message to the old master: a release reaches it as the AMF's UE Context
+// Release Command (after the End Marker); a kept old master just stays the SN.
+func amfSwapCall(req amfSwapMsg) (*amfSwapReply, error) {
+	conn, err := net.DialTimeout("unix", amfMnSwapSocket(), 3*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(swapXnAckTimeout + 3*time.Second))
+	if err := json.NewEncoder(conn).Encode(req); err != nil {
+		return nil, err
+	}
+	var rep amfSwapReply
+	if err := json.NewDecoder(conn).Decode(&rep); err != nil {
+		return nil, err
+	}
+	return &rep, nil
+}
+
+func (s *Server) swapOutcome(imsi string, msg xnHandoverAck) {
+	if msg.Accepted {
+		logger.IKELog.Infof("Role swap to N3IWF for %s committed", imsi)
+	} else {
+		logger.IKELog.Warnf("Role swap to N3IWF for %s not committed: %s", imsi, msg.Reason)
 	}
 }
 
@@ -658,7 +732,10 @@ func (s *Server) serveMnRelayUplink(st *n3iwf_context.MnSwapState, ranUe *n3iwf_
 // ---------------------------------------------------------------------------
 
 type apiSwapRequest struct {
-	Imsi     string `json:"imsi"`
+	Imsi string `json:"imsi"`
+	// Target: the target gNB as the AMF knows it (its N2 IP address or gNB ID).
+	// TargetXn (host:port, v1) is accepted and reduced to its host.
+	Target   string `json:"target"`
 	TargetXn string `json:"targetXn"`
 }
 
@@ -699,8 +776,14 @@ func (s *Server) apiSwapBack(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req apiSwapRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Imsi == "" || req.TargetXn == "" {
-		writeJSON(w, http.StatusBadRequest, apiSwapResponse{Message: "need {imsi, targetXn}"})
+	if err := json.NewDecoder(r.Body).Decode(&req); err == nil && req.Target == "" && req.Target != "" {
+		req.Target = req.Target
+		if h, _, e := net.SplitHostPort(req.Target); e == nil {
+			req.Target = h
+		}
+	}
+	if req.Imsi == "" || req.Target == "" {
+		writeJSON(w, http.StatusBadRequest, apiSwapResponse{Message: "need {imsi, target}"})
 		return
 	}
 	st, ok := n3iwf_context.MnSwapStateLoad(req.Imsi)
@@ -734,23 +817,23 @@ func (s *Server) apiSwapBack(w http.ResponseWriter, r *http.Request) {
 	defer func() { st.Mu.Lock(); st.Busy = false; st.Mu.Unlock() }()
 
 	start := time.Now()
-	ulTeid, err := s.swapBackToGnb(st, ranUe, relay, req.TargetXn)
+	ulTeid, err := s.swapBackToGnb(st, ranUe, relay, req.Target)
 	if err != nil {
-		ikeLog.Errorf("Role swap back to gNB %s for %s failed: %v", req.TargetXn, req.Imsi, err)
+		ikeLog.Errorf("Role swap back to gNB %s for %s failed: %v", req.Target, req.Imsi, err)
 		writeJSON(w, http.StatusInternalServerError, apiSwapResponse{Message: err.Error()})
 		return
 	}
 	ms := time.Since(start).Milliseconds()
 	ikeLog.Infof("Role swap back complete for %s: gNB %s is master, N3IWF is SN (UL-TEID %d), %d ms",
-		req.Imsi, req.TargetXn, ulTeid, ms)
+		req.Imsi, req.Target, ulTeid, ms)
 	writeJSON(w, http.StatusOK, apiSwapResponse{
-		Message: fmt.Sprintf("UE %s: master moved to %s, N3IWF is SN", req.Imsi, req.TargetXn),
+		Message: fmt.Sprintf("UE %s: master moved to %s, N3IWF is SN", req.Imsi, req.Target),
 		Role:    n3iwf_context.MnSwapRoleSN, UlTeid: ulTeid, Millis: ms,
 	})
 }
 
 func (s *Server) swapBackToGnb(st *n3iwf_context.MnSwapState, ranUe *n3iwf_context.N3IWFRanUe,
-	relay net.Conn, targetXn string,
+	relay net.Conn, target string,
 ) (uint32, error) {
 	ikeLog := logger.IKELog
 	ikeUe, pdu := s.mnSwapIkeUe(st.Supi)
@@ -767,21 +850,26 @@ func (s *Server) swapBackToGnb(st *n3iwf_context.MnSwapState, ranUe *n3iwf_conte
 		PduSessionId:      pdu.Id,
 		SourceN3iwf:       true,
 	}
-	conn, err := net.DialTimeout("tcp", targetXn, 3*time.Second)
+	hcJSON, err := json.Marshal(hc)
 	if err != nil {
-		return 0, fmt.Errorf("dial target Xn: %w", err)
+		return 0, err
 	}
-	defer conn.Close()
-	if err := xnWriteJSON(conn, xnTypeHandoverRequest, st.Supi, hc); err != nil {
-		return 0, fmt.Errorf("send Xn Handover Request: %w", err)
+	// Completion signal: the AMF releases our UE-associated NG connection
+	// (UE Context Release Command) once the target's PathSwitch succeeded.
+	done := make(chan struct{}, 1)
+	n3iwf_context.SwapBackDone.Store(ranUe.RanUeNgapId, done)
+	defer n3iwf_context.SwapBackDone.Delete(ranUe.RanUeNgapId)
+	rep, err := amfSwapCall(amfSwapMsg{Type: "handover-required", Supi: st.Supi,
+		AmfUeNgapId: ranUe.AmfUeNgapId, Target: target, Container: hcJSON})
+	if err != nil {
+		return 0, fmt.Errorf("AMF handover-required: %w", err)
 	}
-	t, _, data, err := xnReadPdu(conn, swapXnAckTimeout)
-	if err != nil || t != xnTypeHandoverAck {
-		return 0, fmt.Errorf("read Xn Handover Ack: type %d, %v", t, err)
+	if rep.Status != "ok" {
+		return 0, fmt.Errorf("target not prepared: %s", rep.Error)
 	}
 	var ack xnHandoverAck
-	if err := json.Unmarshal(data, &ack); err != nil {
-		return 0, fmt.Errorf("decode Xn Handover Ack: %w", err)
+	if err := json.Unmarshal(rep.Container, &ack); err != nil {
+		return 0, fmt.Errorf("decode target-to-source container: %w", err)
 	}
 	if !ack.Accepted {
 		return 0, fmt.Errorf("target rejected: %s", ack.Reason)
@@ -799,33 +887,28 @@ func (s *Server) swapBackToGnb(st *n3iwf_context.MnSwapState, ranUe *n3iwf_conte
 	}
 	ikeLog.Infof("Role swap back: sent handover command to UE %s (target %s:%d)", st.Supi, ack.TargetCpIp, ack.TargetCpPort)
 
-	t, _, data, err = xnReadPdu(conn, swapXnCompleteLimit)
-	var done xnHandoverAck
-	if err == nil && t == xnTypeHandoverComplete {
-		err = json.Unmarshal(data, &done)
-		if err == nil && !done.Accepted {
-			err = fmt.Errorf("handover failed at target: %s", done.Reason)
-		}
-	} else if err == nil {
-		err = fmt.Errorf("unexpected Xn PDU type %d", t)
-	}
-	if err != nil {
+	select {
+	case <-done:
+	case <-time.After(swapXnCompleteLimit):
 		// After "handover ready" the UE has already left this relay (it
 		// closes it); the core's state then depends on how far the target
 		// got. Report what we know.
 		st.Mu.Lock()
 		left := st.Relay == nil
 		st.Mu.Unlock()
-		return 0, fmt.Errorf("swap back did not complete (%v); UE left the N3IWF relay: %v", err, left)
+		return 0, fmt.Errorf("swap back did not complete (no release of this N3IWF's NG connection "+
+			"within %v); UE left the N3IWF relay: %v", swapXnCompleteLimit, left)
 	}
 
-	// The gNB is the UE's RAN node at the AMF now: drop our UE-associated NG
-	// connection (no NGAP), keep the user plane as the SN leg.
-	if b, err := hex.DecodeString(done.UlDcTeid); err == nil {
-		if dc, ok := teidFromBytes(b); ok {
-			if err := s.setSessionUplinkTEID(ikeUe, pdu, dc); err != nil {
-				ikeLog.Errorf("Role swap back: re-program UL TEID: %v", err)
-			}
+	// The gNB is the UE's RAN node at the AMF now; the AMF released our
+	// UE-associated NG connection (mnSwapContextRelease). Keep the user plane
+	// as the SN leg with the DC UL TEID it had before the swap to the N3IWF.
+	st.Mu.Lock()
+	snUl := st.SnUlTeid
+	st.Mu.Unlock()
+	if snUl != 0 {
+		if err := s.setSessionUplinkTEID(ikeUe, pdu, snUl); err != nil {
+			ikeLog.Errorf("Role swap back: re-program UL TEID: %v", err)
 		}
 	}
 	st.Mu.Lock()
@@ -834,7 +917,6 @@ func (s *Server) swapBackToGnb(st *n3iwf_context.MnSwapState, ranUe *n3iwf_conte
 	st.Relay = nil
 	st.UplinkTEID = pdu.GTPConnInfo.OutgoingTEID
 	st.Mu.Unlock()
-	s.Context().DeleteRanUe(ranUe.RanUeNgapId)
 	_ = relay.Close()
 	return pdu.GTPConnInfo.OutgoingTEID, nil
 }
@@ -909,8 +991,11 @@ func (s *Server) apiReleaseSecondary(w http.ResponseWriter, r *http.Request) {
 	st.GnbSecondaryDlTei = nil
 	st.GnbSecondaryN3Ip = ""
 	st.Mu.Unlock()
-	if _, err := relay.Write([]byte(ueSecondaryClosed)); err != nil {
-		logger.IKELog.Warnf("Role swap: notify UE of the closed secondary: %v", err)
+	// The UPF stopped the gNB leg and sent it an End Marker; the AMF releases
+	// the gNB, which delivers its last DL, sends the UE its data-plane end
+	// marker and only then closes. The UE drains until then.
+	if _, err := relay.Write([]byte(ueSecondaryDrain)); err != nil {
+		logger.IKELog.Warnf("Role swap: notify UE of the draining secondary: %v", err)
 	}
 	logger.IKELog.Infof("Role swap: UE moved its uplink in %v", tMoved)
 	ms := time.Since(start).Milliseconds()
