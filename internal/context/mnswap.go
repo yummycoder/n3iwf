@@ -45,13 +45,20 @@ type MnSwapState struct {
 
 	// Busy serialises swap procedures for this UE.
 	Busy bool
+
+	// RelayCtl receives the UE's control replies on the relay (e.g.
+	// "secondary moved"); everything else read there is UL NAS.
+	RelayCtl chan string
 }
 
 // PathSwitchResult is delivered by the NGAP handler to the waiting swap.
 type PathSwitchResult struct {
 	ULPrimaryTEID []byte
 	ULDcTEID      []byte
-	Err           error
+	// Acked: an Acknowledge arrived, so the AMF has already switched the UE
+	// to this N3IWF (even if its transfer could not be decoded).
+	Acked bool
+	Err   error
 }
 
 // ModifyConfirmResult is delivered by the NGAP handler to the waiting swap.
@@ -77,7 +84,7 @@ var (
 
 // MnSwapStateFor returns the state for a SUPI, creating it in SN role.
 func MnSwapStateFor(supi string) *MnSwapState {
-	v, _ := mnSwapStates.LoadOrStore(supi, &MnSwapState{Supi: supi, Role: MnSwapRoleSN})
+	v, _ := mnSwapStates.LoadOrStore(supi, &MnSwapState{Supi: supi, Role: MnSwapRoleSN, RelayCtl: make(chan string, 4)})
 	return v.(*MnSwapState)
 }
 

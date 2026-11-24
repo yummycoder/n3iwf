@@ -2,6 +2,7 @@ package ngap
 
 import (
 	"fmt"
+	"net"
 
 	"github.com/free5gc/aper"
 	n3iwf_context "github.com/free5gc/n3iwf/internal/context"
@@ -31,7 +32,7 @@ func (s *Server) HandlePathSwitchRequestAcknowledge(pdu *ngapType.NGAPPDU) {
 		return
 	}
 	var ranUeNgapId int64 = -1
-	var res n3iwf_context.PathSwitchResult
+	res := n3iwf_context.PathSwitchResult{Acked: true}
 	for _, ie := range so.Value.PathSwitchRequestAcknowledge.ProtocolIEs.List {
 		switch ie.Id.Value {
 		case ngapType.ProtocolIEIDRANUENGAPID:
@@ -170,13 +171,14 @@ func (s *Server) mnSwapContextRelease(ue *n3iwf_context.N3IWFRanUe) bool {
 		return false
 	}
 	message.SendUEContextReleaseComplete(ue, nil)
+	var relay net.Conn
 	st.Mu.Lock()
-	if st.RanUe == ue {
+	if st.RanUe == ue { // only the live NG connection owns the relay
 		st.RanUe = nil
 		st.Role = n3iwf_context.MnSwapRoleSN
+		relay = st.Relay
+		st.Relay = nil
 	}
-	relay := st.Relay
-	st.Relay = nil
 	st.Mu.Unlock()
 	s.Context().DeleteRanUe(ue.RanUeNgapId)
 	if relay != nil {

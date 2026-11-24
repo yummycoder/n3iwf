@@ -66,9 +66,20 @@ const (
 	// "swap failed" (the UE reverts its N1 to the old master).
 	ueSwapComplete = "swap complete"
 	ueSwapFailed   = "swap failed"
+	// "swap complete keep": committed, but the old master could not be
+	// released at the core, so the UE keeps it as the secondary.
+	ueSwapKeepSuffix = " keep"
+	// release-secondary handshake: N3IWF "secondary release" -> UE moves its
+	// uplink, answers "secondary moved" -> N3IWF DC release -> "secondary
+	// closed" (UE closes the gNB conns) or "secondary restore" (UE moves the
+	// uplink back; the gNB stays the secondary).
+	ueSecondaryMoved   = "secondary moved"
+	ueSecondaryClosed  = "secondary closed"
+	ueSecondaryRestore = "secondary restore"
 
 	swapAttachTimeout   = 10 * time.Second
 	swapNgapTimeout     = 5 * time.Second
+	swapPathSwitchLimit = 10 * time.Second
 	swapXnAckTimeout    = 10 * time.Second
 	swapXnCompleteLimit = 20 * time.Second
 )
@@ -394,6 +405,12 @@ func (s *Server) handleSwapToN3iwf(conn net.Conn, imsi string, data []byte) {
 		select {
 		case relay = <-pa.attached:
 		case <-time.After(2 * time.Second):
+			go func() { // a relay delivered later: tell the UE, close it
+				if c := <-pa.attached; c != nil {
+					_, _ = c.Write([]byte(ueSwapFailed))
+					_ = c.Close()
+				}
+			}()
 			s.swapComplete(conn, hc.Imsi, xnHandoverAck{Accepted: false, Reason: "relay attach lost"})
 			return
 		}
@@ -452,15 +469,22 @@ func (s *Server) handleSwapToN3iwf(conn net.Conn, imsi string, data []byte) {
 	var ps n3iwf_context.PathSwitchResult
 	select {
 	case ps = <-psCh:
-	case <-time.After(swapNgapTimeout):
+	case <-time.After(swapPathSwitchLimit):
 		ps.Err = fmt.Errorf("timeout waiting for PathSwitchRequestAcknowledge")
 	}
-	if ps.Err != nil {
+	if !ps.Acked {
+		// PathSwitchRequestFailure or no answer: the AMF did not switch the
+		// UE, the old master still serves it -> revert the UE.
 		fail(ps.Err.Error())
 		return
 	}
+	if ps.Err != nil {
+		// Acknowledged: the AMF moved the UE to us. Go forward; the UL keeps
+		// its current TEID (the UPF matches UL by TEID, it stays valid).
+		ikeLog.Errorf("Role swap: %v; committing with UL-TEID %d", ps.Err, pdu.GTPConnInfo.OutgoingTEID)
+	}
 	tPsAck := time.Since(tPs)
-	ulPrimary, _ := teidFromBytes(ps.ULPrimaryTEID)
+	ulPrimary, _ := teidFromBytes(ps.ULPrimaryTEID) // 0 (no change) if the Ack had none
 
 	// Phase 3: the N3IWF leg is the primary tunnel now: use the primary UL TEID.
 	if err := s.setSessionUplinkTEID(ikeUe, pdu, ulPrimary); err != nil {
@@ -482,7 +506,12 @@ func (s *Server) handleSwapToN3iwf(conn net.Conn, imsi string, data []byte) {
 	var tRel time.Duration
 	if hc.ReleaseSecondary {
 		t0 := time.Now()
-		if err := s.mnSwapDcRelease(ranUe, pdu, own); err != nil {
+		err := s.mnSwapDcRelease(ranUe, pdu, own)
+		if err != nil {
+			ikeLog.Warnf("Role swap: DC release of the old master failed: %v; retrying once", err)
+			err = s.mnSwapDcRelease(ranUe, pdu, own)
+		}
+		if err != nil {
 			ikeLog.Errorf("Role swap: DC release of the old master failed: %v (old master stays as SN)", err)
 		} else {
 			st.Mu.Lock()
@@ -498,8 +527,12 @@ func (s *Server) handleSwapToN3iwf(conn net.Conn, imsi string, data []byte) {
 	st.Mu.Unlock()
 	// Phase 5: the UE may now move its uplink (release) or keep the old
 	// master as its secondary leg (keep).
-	if _, err := relay.Write([]byte(ueSwapComplete)); err != nil {
-		ikeLog.Errorf("Role swap: send swap complete to UE: %v", err)
+	verdict := ueSwapComplete
+	if keep && hc.ReleaseSecondary {
+		verdict += ueSwapKeepSuffix // release failed: the UE must keep the old master
+	}
+	if _, err := relay.Write([]byte(verdict)); err != nil {
+		ikeLog.Errorf("Role swap: send %q to UE: %v", verdict, err)
 	}
 	s.swapComplete(conn, hc.Imsi, xnHandoverAck{
 		Accepted:      true,
@@ -599,6 +632,13 @@ func (s *Server) serveMnRelayUplink(st *n3iwf_context.MnSwapState, ranUe *n3iwf_
 			return
 		}
 		if n == 0 {
+			continue
+		}
+		if msg := string(buf[:n]); msg == ueSecondaryMoved {
+			select {
+			case st.RelayCtl <- msg:
+			default:
+			}
 			continue
 		}
 		st.Mu.Lock()
@@ -832,17 +872,36 @@ func (s *Server) apiReleaseSecondary(w http.ResponseWriter, r *http.Request) {
 	}
 	start := time.Now()
 	// The UE moves its uplink off the gNB first (the gNB's DC UL TEID dies
-	// with the DC release) and keeps the gNB DP open for in-flight DL for a
-	// grace period that covers the release below.
-	if relay != nil {
-		if _, err := relay.Write([]byte(ueSecondaryRelease)); err != nil {
-			logger.IKELog.Warnf("Role swap: notify UE of the secondary release: %v", err)
-		}
-		time.Sleep(100 * time.Millisecond)
+	// with the DC release) and confirms; only then is the DC leg released.
+	// The UE keeps the gNB DP open for DL until the outcome.
+	if relay == nil {
+		writeJSON(w, http.StatusConflict, apiSwapResponse{Message: "no N1 relay connection to the UE"})
+		return
 	}
+	for len(st.RelayCtl) > 0 {
+		<-st.RelayCtl
+	}
+	if _, err := relay.Write([]byte(ueSecondaryRelease)); err != nil {
+		writeJSON(w, http.StatusInternalServerError, apiSwapResponse{Message: "notify UE: " + err.Error()})
+		return
+	}
+	select {
+	case <-st.RelayCtl:
+	case <-time.After(3 * time.Second):
+		_, _ = relay.Write([]byte(ueSecondaryRestore))
+		writeJSON(w, http.StatusInternalServerError, apiSwapResponse{Message: "UE did not confirm the uplink move"})
+		return
+	}
+	tMoved := time.Since(start)
 	own := message.SwapTunnel{TEID: pdu.GTPConnInfo.IncomingTEID, Addr: s.Config().GetN3iwfGtpBindAddress()}
-	if err := s.mnSwapDcRelease(ranUe, pdu, own); err != nil {
-		writeJSON(w, http.StatusInternalServerError, apiSwapResponse{Message: "DC release: " + err.Error()})
+	err := s.mnSwapDcRelease(ranUe, pdu, own)
+	if err != nil {
+		logger.IKELog.Warnf("Role swap: DC release failed: %v; retrying once", err)
+		err = s.mnSwapDcRelease(ranUe, pdu, own)
+	}
+	if err != nil {
+		_, _ = relay.Write([]byte(ueSecondaryRestore))
+		writeJSON(w, http.StatusInternalServerError, apiSwapResponse{Message: "DC release: " + err.Error() + " (UE restored the gNB secondary)"})
 		return
 	}
 	st.Mu.Lock()
@@ -850,6 +909,10 @@ func (s *Server) apiReleaseSecondary(w http.ResponseWriter, r *http.Request) {
 	st.GnbSecondaryDlTei = nil
 	st.GnbSecondaryN3Ip = ""
 	st.Mu.Unlock()
+	if _, err := relay.Write([]byte(ueSecondaryClosed)); err != nil {
+		logger.IKELog.Warnf("Role swap: notify UE of the closed secondary: %v", err)
+	}
+	logger.IKELog.Infof("Role swap: UE moved its uplink in %v", tMoved)
 	ms := time.Since(start).Milliseconds()
 	logger.IKELog.Infof("Role swap: gNB secondary of %s released (%d ms)", req.Imsi, ms)
 	writeJSON(w, http.StatusOK, apiSwapResponse{Message: "gNB secondary released", Role: n3iwf_context.MnSwapRoleMN, Millis: ms})
