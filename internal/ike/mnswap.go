@@ -36,6 +36,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -680,6 +681,14 @@ func (s *Server) handleMnRelayConn(ikeUe *n3iwf_context.N3IWFIkeUe, conn net.Con
 		return // keep holding it, as before
 	}
 	imsi := strings.TrimSpace(msg[len(ueHandoverAttach)+1:])
+	// An OAI nrUE asks for framed messages ("handover attach imsi-... framed"):
+	// after the unframed "handover ready", every message in both directions
+	// carries a 4-byte big-endian length. free-ran-ue relays stay unframed.
+	framed := false
+	if strings.HasSuffix(imsi, " "+relayFramedFlag) {
+		framed = true
+		imsi = strings.TrimSpace(strings.TrimSuffix(imsi, " "+relayFramedFlag))
+	}
 	if imsi != ikeUe.MnSupi {
 		ikeLog.Warnf("Role swap: relay attach for %s over the IPsec SA of %s: refused", imsi, ikeUe.MnSupi)
 		_ = conn.Close()
@@ -696,8 +705,58 @@ func (s *Server) handleMnRelayConn(ikeUe *n3iwf_context.N3IWFIkeUe, conn net.Con
 		_ = conn.Close()
 		return
 	}
-	ikeLog.Infof("Role swap: UE %s N1 relay attached from %s; sent handover ready", imsi, conn.RemoteAddr())
+	ikeLog.Infof("Role swap: UE %s N1 relay attached from %s; sent handover ready (framed: %v)", imsi, conn.RemoteAddr(), framed)
+	if framed {
+		conn = newFramedConn(conn)
+	}
 	pa.attached <- conn
+}
+
+const relayFramedFlag = "framed"
+
+// framedConn gives one relay message per Read and sends one message per
+// Write, with a 4-byte big-endian length prefix on the wire.
+type framedConn struct {
+	net.Conn
+	wmu     sync.Mutex
+	rmu     sync.Mutex
+	pending []byte
+}
+
+func newFramedConn(c net.Conn) *framedConn { return &framedConn{Conn: c} }
+
+func (f *framedConn) Write(p []byte) (int, error) {
+	f.wmu.Lock()
+	defer f.wmu.Unlock()
+	b := make([]byte, 4+len(p))
+	binary.BigEndian.PutUint32(b, uint32(len(p))) // #nosec G115 -- relay messages are small
+	copy(b[4:], p)
+	if _, err := f.Conn.Write(b); err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
+
+func (f *framedConn) Read(p []byte) (int, error) {
+	f.rmu.Lock()
+	defer f.rmu.Unlock()
+	if len(f.pending) == 0 {
+		var h [4]byte
+		if _, err := io.ReadFull(f.Conn, h[:]); err != nil {
+			return 0, err
+		}
+		l := binary.BigEndian.Uint32(h[:])
+		if l > 1<<20 {
+			return 0, fmt.Errorf("relay message of %d bytes", l)
+		}
+		f.pending = make([]byte, l)
+		if _, err := io.ReadFull(f.Conn, f.pending); err != nil {
+			return 0, err
+		}
+	}
+	n := copy(p, f.pending)
+	f.pending = f.pending[n:]
+	return n, nil
 }
 
 // serveMnRelayUplink forwards the UE's UL NAS (one PDU per read, the
