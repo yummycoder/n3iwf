@@ -52,6 +52,11 @@ type MnSwapState struct {
 	// RelayCtl receives the UE's control replies on the relay (e.g.
 	// "secondary moved"); everything else read there is UL NAS.
 	RelayCtl chan string
+
+	// HoPrepInfo is the RRC HandoverPreparationInformation (base64) an OAI
+	// gNB master passed with the swap to this N3IWF; it is the UE context a
+	// gNB target needs on the swap back (UE capabilities, RRC config).
+	HoPrepInfo string
 }
 
 // PathSwitchResult is delivered by the NGAP handler to the waiting swap.
