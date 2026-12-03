@@ -98,6 +98,11 @@ type xnHandoverContext struct {
 	PduSessionId      int64  `json:"pduSessionId"`
 	ReleaseSecondary  bool   `json:"releaseSecondary,omitempty"`
 	SourceN3iwf       bool   `json:"sourceN3iwf,omitempty"`
+	// OAI gNB (RRC-based UE): HandoverPreparationInformation (base64) from
+	// the gNB master, kept by the N3IWF and passed to the swap-back target,
+	// and the UPF N3 address of the primary UL tunnel.
+	HoPrepInfo string `json:"hoPrepInfo,omitempty"`
+	UpfN3Ip    string `json:"upfN3Ip,omitempty"`
 }
 
 type xnHandoverAck struct {
@@ -111,6 +116,8 @@ type xnHandoverAck struct {
 	UlDcTeid      string `json:"ulDcTeid"`
 	Deferred      bool   `json:"deferred,omitempty"`
 	TargetN3iwf   bool   `json:"targetN3iwf,omitempty"`
+	// OAI gNB target: the RRC HandoverCommand (base64) the UE applies.
+	RrcContainer string `json:"rrcContainer,omitempty"`
 }
 
 type ueHandoverTarget struct {
@@ -120,6 +127,7 @@ type ueHandoverTarget struct {
 	DpPort        int    `json:"dpPort"`
 	N3iwf         bool   `json:"n3iwf,omitempty"`
 	KeepSecondary bool   `json:"keepSecondary,omitempty"`
+	RrcContainer  string `json:"rrcContainer,omitempty"`
 }
 
 func xnMarshal(t byte, imsi string, data []byte) []byte {
@@ -426,6 +434,9 @@ func (s *Server) handleSwapToN3iwf(reply func(xnHandoverAck), imsi string, data 
 		return
 	}
 	st.Busy = true
+	if hc.HoPrepInfo != "" {
+		st.HoPrepInfo = hc.HoPrepInfo
+	}
 	st.Mu.Unlock()
 	defer func() { st.Mu.Lock(); st.Busy = false; st.Mu.Unlock() }()
 
@@ -849,7 +860,11 @@ func (s *Server) swapBackToGnb(st *n3iwf_context.MnSwapState, ranUe *n3iwf_conte
 		SecondaryN3Ip:     s.Config().GetN3iwfGtpBindAddress(),
 		PduSessionId:      pdu.Id,
 		SourceN3iwf:       true,
+		UpfN3Ip:           pdu.GTPConnInfo.UPFIPAddr,
 	}
+	st.Mu.Lock()
+	hc.HoPrepInfo = st.HoPrepInfo
+	st.Mu.Unlock()
 	hcJSON, err := json.Marshal(hc)
 	if err != nil {
 		return 0, err
@@ -878,7 +893,7 @@ func (s *Server) swapBackToGnb(st *n3iwf_context.MnSwapState, ranUe *n3iwf_conte
 		return 0, fmt.Errorf("target did not prepare a deferred handover")
 	}
 	cmd, err := json.Marshal(ueHandoverTarget{CpIp: ack.TargetCpIp, CpPort: ack.TargetCpPort,
-		DpIp: ack.TargetDpIp, DpPort: ack.TargetDpPort})
+		DpIp: ack.TargetDpIp, DpPort: ack.TargetDpPort, RrcContainer: ack.RrcContainer})
 	if err != nil {
 		return 0, err
 	}
